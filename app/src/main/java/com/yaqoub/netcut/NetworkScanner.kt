@@ -18,9 +18,9 @@ data class NetworkDevice(
 )
 
 object NetworkScanner {
-    private const val MAX_ADDRESSES = 1022L
+    private const val MAX_ADDRESSES = 4094L
     private const val PROBE_TIMEOUT_MS = 250
-    private const val SCAN_TIMEOUT_SECONDS = 30L
+    private const val SCAN_TIMEOUT_SECONDS = 60L
     private const val IPV4_MASK = 0xFFFFFFFFL
 
     fun scan(context: Context): List<NetworkDevice> {
@@ -90,7 +90,7 @@ object NetworkScanner {
         }
 
         val addresses = (scanStart..scanEnd).filter { it != localIp }
-        val executor = Executors.newFixedThreadPool(48)
+        val executor = Executors.newFixedThreadPool(64)
         try {
             val probes = addresses.map { address ->
                 Callable {
