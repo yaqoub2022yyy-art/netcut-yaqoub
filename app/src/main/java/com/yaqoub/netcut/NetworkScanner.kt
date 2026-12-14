@@ -18,9 +18,10 @@ data class NetworkDevice(
 )
 
 object NetworkScanner {
-    private const val MAX_ADDRESSES = 1022
+    private const val MAX_ADDRESSES = 1022L
     private const val PROBE_TIMEOUT_MS = 250
     private const val SCAN_TIMEOUT_SECONDS = 30L
+    private const val IPV4_MASK = 0xFFFFFFFFL
 
     fun scan(context: Context): List<NetworkDevice> {
         val appContext = context.applicationContext
@@ -37,25 +38,25 @@ object NetworkScanner {
         }
 
         val linkProperties = connectivity.getLinkProperties(activeNetwork)
-        var localAddress: Int? = null
+        var localAddress: Long? = null
         var prefixLength: Int? = null
 
-        // LinkProperties supports Wi-Fi and Ethernet without assuming a fixed interface name.
+        // Use conventional network-byte order for all IPv4 arithmetic.
         val linkAddress = linkProperties?.linkAddresses
             ?.firstOrNull { it.address is java.net.Inet4Address && !it.address.isLoopbackAddress && !it.address.isLinkLocalAddress }
         if (linkAddress != null) {
-            localAddress = addressToLittleEndianInt(linkAddress.address.address)
+            localAddress = addressToUnsignedLong(linkAddress.address.address)
             prefixLength = linkAddress.prefixLength
         }
 
-        // Older-device / vendor fallback for Wi-Fi DHCP information.
+        // DhcpInfo stores IPv4 integers in little-endian order on Android.
         if ((localAddress == null || prefixLength == null) && isWifi) {
             val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 ?: error("خدمة Wi-Fi غير متاحة على هذا الجهاز.")
             @Suppress("DEPRECATION")
             val dhcp = wifi.dhcpInfo ?: error("تعذر قراءة معلومات الشبكة من Wi-Fi.")
             if (dhcp.ipAddress != 0 && dhcp.netmask != 0) {
-                localAddress = dhcp.ipAddress
+                localAddress = Integer.reverseBytes(dhcp.ipAddress).toLong() and IPV4_MASK
                 prefixLength = Integer.bitCount(dhcp.netmask)
             }
         }
@@ -66,26 +67,26 @@ object NetworkScanner {
             error("نطاق IPv4 الحالي غير مناسب للفحص (بادئة الشبكة: /$prefix).")
         }
 
-        val mask = (1 shl prefix) - 1
+        // Long avoids signed-Int overflow for addresses whose final octet is >= 128.
+        val mask = (IPV4_MASK shl (32 - prefix)) and IPV4_MASK
         val network = localIp and mask
-        val broadcast = network or mask.inv()
-        val firstHost = network + 1
-        val lastHost = broadcast - 1
+        val broadcast = network or (mask xor IPV4_MASK)
+        val firstHost = network + 1L
+        val lastHost = broadcast - 1L
         if (lastHost < firstHost) error("نطاق الشبكة غير صالح.")
 
-        // For large subnets, scan a bounded window around this phone instead of
-        // silently scanning only the first addresses of the subnet.
-        val hostCount = lastHost.toLong() - firstHost.toLong() + 1L
-        val scanStart: Int
-        val scanEnd: Int
+        // For large subnets, scan a bounded window around this phone.
+        val hostCount = lastHost - firstHost + 1L
+        val scanStart: Long
+        val scanEnd: Long
         if (hostCount <= MAX_ADDRESSES) {
             scanStart = firstHost
             scanEnd = lastHost
         } else {
-            val halfWindow = MAX_ADDRESSES / 2
+            val halfWindow = MAX_ADDRESSES / 2L
             scanStart = maxOf(firstHost, localIp - halfWindow)
-                .coerceAtMost(lastHost - MAX_ADDRESSES + 1)
-            scanEnd = minOf(lastHost, scanStart + MAX_ADDRESSES - 1)
+                .coerceAtMost(lastHost - MAX_ADDRESSES + 1L)
+            scanEnd = minOf(lastHost, scanStart + MAX_ADDRESSES - 1L)
         }
 
         val addresses = (scanStart..scanEnd).filter { it != localIp }
@@ -93,8 +94,8 @@ object NetworkScanner {
         try {
             val probes = addresses.map { address ->
                 Callable {
-                    val ip = intToIp(address)
-                    val host = InetAddress.getByAddress(ipToBytes(address))
+                    val ip = longToIp(address)
+                    val host = InetAddress.getByAddress(longToBytes(address))
                     var responded = false
                     try {
                         responded = host.isReachable(PROBE_TIMEOUT_MS)
@@ -164,47 +165,40 @@ object NetworkScanner {
         return entries
     }
 
-    private fun addressToLittleEndianInt(bytes: ByteArray): Int {
-        return (bytes[0].toInt() and 0xff) or
-            ((bytes[1].toInt() and 0xff) shl 8) or
-            ((bytes[2].toInt() and 0xff) shl 16) or
-            ((bytes[3].toInt() and 0xff) shl 24)
+    private fun addressToUnsignedLong(bytes: ByteArray): Long {
+        return ((bytes[0].toLong() and 0xffL) shl 24) or
+            ((bytes[1].toLong() and 0xffL) shl 16) or
+            ((bytes[2].toLong() and 0xffL) shl 8) or
+            (bytes[3].toLong() and 0xffL)
     }
 
-    private fun isInSubnet(ip: String, network: Int, mask: Int): Boolean {
-        val octets = ip.split(".")
-        if (octets.size != 4) return false
-        val value = try {
-            (octets[0].toInt() and 0xff) or
-                ((octets[1].toInt() and 0xff) shl 8) or
-                ((octets[2].toInt() and 0xff) shl 16) or
-                ((octets[3].toInt() and 0xff) shl 24)
-        } catch (_: Exception) {
-            return false
-        }
-        return (value and mask) == network
+    private fun isInSubnet(ip: String, network: Long, mask: Long): Boolean {
+        val value = ipToUnsignedLong(ip)
+        return value != Long.MAX_VALUE && (value and mask) == network
     }
 
     private fun ipToUnsignedLong(ip: String): Long {
         val parts = ip.split(".")
         if (parts.size != 4) return Long.MAX_VALUE
         return try {
-            (parts[0].toLong() shl 24) or
-                (parts[1].toLong() shl 16) or
-                (parts[2].toLong() shl 8) or
-                parts[3].toLong()
+            val octets = parts.map { it.toInt() }
+            if (octets.any { it !in 0..255 }) return Long.MAX_VALUE
+            (octets[0].toLong() shl 24) or
+                (octets[1].toLong() shl 16) or
+                (octets[2].toLong() shl 8) or
+                octets[3].toLong()
         } catch (_: Exception) {
             Long.MAX_VALUE
         }
     }
 
-    private fun intToIp(value: Int): String =
-        "${value and 0xff}.${(value shr 8) and 0xff}.${(value shr 16) and 0xff}.${(value shr 24) and 0xff}"
+    private fun longToIp(value: Long): String =
+        "${(value shr 24) and 0xff}.${(value shr 16) and 0xff}.${(value shr 8) and 0xff}.${value and 0xff}"
 
-    private fun ipToBytes(value: Int): ByteArray = byteArrayOf(
-        (value and 0xff).toByte(),
-        ((value shr 8) and 0xff).toByte(),
+    private fun longToBytes(value: Long): ByteArray = byteArrayOf(
+        ((value shr 24) and 0xff).toByte(),
         ((value shr 16) and 0xff).toByte(),
-        ((value shr 24) and 0xff).toByte()
+        ((value shr 8) and 0xff).toByte(),
+        (value and 0xff).toByte()
     )
 }
