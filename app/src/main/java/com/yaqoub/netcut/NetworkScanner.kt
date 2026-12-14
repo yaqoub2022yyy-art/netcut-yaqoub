@@ -1,9 +1,12 @@
 package com.yaqoub.netcut
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import java.net.InetAddress
 import java.net.Socket
+import java.net.InetSocketAddress
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -15,25 +18,78 @@ data class NetworkDevice(
 )
 
 object NetworkScanner {
+    private const val MAX_ADDRESSES = 1022
+    private const val PROBE_TIMEOUT_MS = 250
+    private const val SCAN_TIMEOUT_SECONDS = 30L
+
     fun scan(context: Context): List<NetworkDevice> {
-        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            ?: error("خدمة Wi-Fi غير متاحة على هذا الجهاز.")
-        @Suppress("DEPRECATION")
-        val dhcp = wifi.dhcpInfo ?: error("تعذر قراءة معلومات الشبكة. تأكد من الاتصال بشبكة Wi-Fi.")
-        val localIp = dhcp.ipAddress
-        val netmask = dhcp.netmask
-        if (localIp == 0 || netmask == 0) {
-            error("لم يتم الحصول على عنوان IP وقناع الشبكة من Wi-Fi.")
+        val appContext = context.applicationContext
+        val connectivity = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val activeNetwork = connectivity.activeNetwork
+            ?: error("لا يوجد اتصال شبكة نشط.")
+
+        val capabilities = connectivity.getNetworkCapabilities(activeNetwork)
+            ?: error("تعذر تحديد نوع الاتصال الحالي.")
+        val isWifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val isEthernet = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        if (!isWifi && !isEthernet) {
+            error("اكتشاف الأجهزة المحلية متاح حالياً عبر Wi-Fi أو Ethernet، وليس عبر بيانات الهاتف.")
         }
 
-        val network = localIp and netmask
-        val broadcast = network or netmask.inv()
+        val linkProperties = connectivity.getLinkProperties(activeNetwork)
+        var localAddress: Int? = null
+        var prefixLength: Int? = null
+
+        // LinkProperties supports Wi-Fi and Ethernet without assuming a fixed interface name.
+        val linkAddress = linkProperties?.linkAddresses
+            ?.firstOrNull { it.address is java.net.Inet4Address && !it.address.isLoopbackAddress && !it.address.isLinkLocalAddress }
+        if (linkAddress != null) {
+            localAddress = addressToLittleEndianInt(linkAddress.address.address)
+            prefixLength = linkAddress.prefixLength
+        }
+
+        // Older-device / vendor fallback for Wi-Fi DHCP information.
+        if ((localAddress == null || prefixLength == null) && isWifi) {
+            val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: error("خدمة Wi-Fi غير متاحة على هذا الجهاز.")
+            @Suppress("DEPRECATION")
+            val dhcp = wifi.dhcpInfo ?: error("تعذر قراءة معلومات الشبكة من Wi-Fi.")
+            if (dhcp.ipAddress != 0 && dhcp.netmask != 0) {
+                localAddress = dhcp.ipAddress
+                prefixLength = Integer.bitCount(dhcp.netmask)
+            }
+        }
+
+        val localIp = localAddress ?: error("لم يتم العثور على عنوان IPv4 محلي.")
+        val prefix = prefixLength ?: error("تعذر تحديد قناع الشبكة.")
+        if (prefix !in 1..30) {
+            error("نطاق IPv4 الحالي غير مناسب للفحص (بادئة الشبكة: /$prefix).")
+        }
+
+        val mask = if (prefix == 32) -1 else ((-1 shl prefix) and 0xffffffff.toInt())
+        val network = localIp and mask
+        val broadcast = network or mask.inv()
         val firstHost = network + 1
         val lastHost = broadcast - 1
         if (lastHost < firstHost) error("نطاق الشبكة غير صالح.")
 
-        val addresses = (firstHost..lastHost).take(1022)
-        val executor = Executors.newFixedThreadPool(32)
+        // For large subnets, scan a bounded window around this phone instead of
+        // silently scanning only the first addresses of the subnet.
+        val hostCount = lastHost.toLong() - firstHost.toLong() + 1L
+        val scanStart: Int
+        val scanEnd: Int
+        if (hostCount <= MAX_ADDRESSES) {
+            scanStart = firstHost
+            scanEnd = lastHost
+        } else {
+            val halfWindow = MAX_ADDRESSES / 2
+            scanStart = maxOf(firstHost, localIp - halfWindow)
+                .coerceAtMost(lastHost - MAX_ADDRESSES + 1)
+            scanEnd = minOf(lastHost, scanStart + MAX_ADDRESSES - 1)
+        }
+
+        val addresses = (scanStart..scanEnd).filter { it != localIp }
+        val executor = Executors.newFixedThreadPool(48)
         try {
             val probes = addresses.map { address ->
                 Callable {
@@ -41,26 +97,28 @@ object NetworkScanner {
                     val host = InetAddress.getByAddress(ipToBytes(address))
                     var responded = false
                     try {
-                        responded = host.isReachable(350)
+                        responded = host.isReachable(PROBE_TIMEOUT_MS)
                     } catch (_: Exception) {
                     }
                     if (!responded) {
-                        responded = listOf(80, 443, 8080).any { port ->
+                        for (port in intArrayOf(80, 443, 8080)) {
                             try {
                                 Socket().use { socket ->
-                                    socket.connect(java.net.InetSocketAddress(host, port), 160)
+                                    socket.connect(InetSocketAddress(host, port), PROBE_TIMEOUT_MS)
                                 }
-                                true
+                                responded = true
+                                break
                             } catch (_: Exception) {
-                                false
                             }
                         }
                     }
                     ip to responded
                 }
             }
-            val results = executor.invokeAll(probes, 12, TimeUnit.SECONDS)
+
+            val results = executor.invokeAll(probes, SCAN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             val arpEntries = readArpTable()
+                .filterKeys { isInSubnet(it, network, mask) }
             val found = linkedMapOf<String, NetworkDevice>()
 
             for (future in results) {
@@ -75,12 +133,13 @@ object NetworkScanner {
                     found[ip] = NetworkDevice(ip, mac, responded)
                 }
             }
+
             for ((ip, mac) in arpEntries) {
-                if (found[ip] == null && isInSubnet(ip, network, netmask)) {
+                if (found[ip] == null) {
                     found[ip] = NetworkDevice(ip, mac, false)
                 }
             }
-            return found.values.sortedBy { ipToLong(it.ipAddress) }
+            return found.values.sortedBy { ipToUnsignedLong(it.ipAddress) }
         } finally {
             executor.shutdownNow()
         }
@@ -105,30 +164,37 @@ object NetworkScanner {
         return entries
     }
 
+    private fun addressToLittleEndianInt(bytes: ByteArray): Int {
+        return (bytes[0].toInt() and 0xff) or
+            ((bytes[1].toInt() and 0xff) shl 8) or
+            ((bytes[2].toInt() and 0xff) shl 16) or
+            ((bytes[3].toInt() and 0xff) shl 24)
+    }
+
     private fun isInSubnet(ip: String, network: Int, mask: Int): Boolean {
         val octets = ip.split(".")
         if (octets.size != 4) return false
         val value = try {
-            octets[0].toInt() or
-                (octets[1].toInt() shl 8) or
-                (octets[2].toInt() shl 16) or
-                (octets[3].toInt() shl 24)
+            (octets[0].toInt() and 0xff) or
+                ((octets[1].toInt() and 0xff) shl 8) or
+                ((octets[2].toInt() and 0xff) shl 16) or
+                ((octets[3].toInt() and 0xff) shl 24)
         } catch (_: Exception) {
             return false
         }
         return (value and mask) == network
     }
 
-    private fun ipToLong(ip: String): Int {
+    private fun ipToUnsignedLong(ip: String): Long {
         val parts = ip.split(".")
-        if (parts.size != 4) return -1
+        if (parts.size != 4) return Long.MAX_VALUE
         return try {
-            (parts[0].toInt() shl 24) or
-                (parts[1].toInt() shl 16) or
-                (parts[2].toInt() shl 8) or
-                parts[3].toInt()
+            (parts[0].toLong() shl 24) or
+                (parts[1].toLong() shl 16) or
+                (parts[2].toLong() shl 8) or
+                parts[3].toLong()
         } catch (_: Exception) {
-            -1
+            Long.MAX_VALUE
         }
     }
 
