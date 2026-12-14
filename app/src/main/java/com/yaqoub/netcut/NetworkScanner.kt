@@ -66,7 +66,7 @@ object NetworkScanner {
             error("نطاق IPv4 الحالي غير مناسب للفحص (بادئة الشبكة: /$prefix).")
         }
 
-        val mask = if (prefix == 32) -1 else ((-1 shl prefix) and 0xffffffff.toInt())
+        val mask = (1 shl prefix) - 1
         val network = localIp and mask
         val broadcast = network or mask.inv()
         val firstHost = network + 1
