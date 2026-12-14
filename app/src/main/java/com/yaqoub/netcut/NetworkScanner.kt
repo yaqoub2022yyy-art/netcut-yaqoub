@@ -106,8 +106,17 @@ object NetworkScanner {
     }
 
     private fun isInSubnet(ip: String, network: Int, mask: Int): Boolean {
-        val value = ipToLong(ip)
-        return value >= 0 && (value and mask) == network
+        val octets = ip.split(".")
+        if (octets.size != 4) return false
+        val value = try {
+            octets[0].toInt() or
+                (octets[1].toInt() shl 8) or
+                (octets[2].toInt() shl 16) or
+                (octets[3].toInt() shl 24)
+        } catch (_: Exception) {
+            return false
+        }
+        return (value and mask) == network
     }
 
     private fun ipToLong(ip: String): Int {
